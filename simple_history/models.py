@@ -1088,6 +1088,41 @@ class HistoricalChanges(ModelTypeHint):
         changed_fields = [change.field for change in changes]
         return ModelDelta(changes, changed_fields, old_history, self)
 
+    def changes_from_previous(
+        self,
+        excluded_fields: Iterable[str] = None,
+        included_fields: Iterable[str] = None,
+        *,
+        foreign_keys_are_objs=False,
+    ) -> Union["ModelDelta", None]:
+        """
+        Get the changes between this historical record and the previous one.
+
+        This is a convenience method that automatically compares this record
+        with the immediately preceding record using ``diff_against()``.
+
+        :param excluded_fields: The names of fields to exclude from diffing.
+               This takes precedence over ``included_fields``.
+        :param included_fields: The names of the only fields to include when diffing.
+               If not provided, all history-tracked fields will be included.
+        :param foreign_keys_are_objs: If ``False``, the returned diff will only contain
+               the raw PKs of any ``ForeignKey`` fields.
+               If ``True``, the diff will contain the actual related model objects
+               instead of just the PKs; deleted related objects will be instances of
+               ``DeletedObject``.
+        :return: A ``ModelDelta`` object representing the changes, or ``None`` if
+                 there is no previous record (i.e., this is the first record).
+        """
+        prev_record = self.prev_record
+        if prev_record is None:
+            return None
+        return self.diff_against(
+            prev_record,
+            excluded_fields=excluded_fields,
+            included_fields=included_fields,
+            foreign_keys_are_objs=foreign_keys_are_objs,
+        )
+
     def _get_field_changes_for_diff(
         self,
         old_history: "HistoricalChanges",
@@ -1212,6 +1247,13 @@ class DeletedObject:
         }
         return f"{deleted_model_str} (pk={self.pk})"
 
+    def to_dict(self):
+        return {
+            "deleted_object": True,
+            "model": self.model._meta.label,
+            "pk": self.pk,
+        }
+
 
 # Either:
 # - The value of a foreign key field:
@@ -1237,6 +1279,32 @@ class ModelChange:
     old: ModelChangeValue
     new: ModelChangeValue
 
+    @staticmethod
+    def _value_to_dict(value):
+        if isinstance(value, DeletedObject):
+            return value.to_dict()
+        elif isinstance(value, list):
+            return [
+                {k: ModelChange._value_to_dict(v) for k, v in item.items()}
+                if isinstance(item, dict)
+                else ModelChange._value_to_dict(item)
+                for item in value
+            ]
+        elif hasattr(value, "_meta"):
+            return {
+                "model": value._meta.label,
+                "pk": value.pk,
+                "str": str(value),
+            }
+        return value
+
+    def to_dict(self):
+        return {
+            "field": self.field,
+            "old": self._value_to_dict(self.old),
+            "new": self._value_to_dict(self.new),
+        }
+
 
 @dataclass(frozen=True)
 class ModelDelta:
@@ -1244,3 +1312,27 @@ class ModelDelta:
     changed_fields: Sequence[str]
     old_record: HistoricalChanges
     new_record: HistoricalChanges
+
+    @staticmethod
+    def _record_to_dict(record):
+        if record is None:
+            return None
+        return {
+            "history_id": record.history_id,
+            "history_date": record.history_date.isoformat()
+            if record.history_date
+            else None,
+            "history_type": record.history_type,
+            "history_user_id": record.history_user_id
+            if hasattr(record, "history_user_id")
+            else None,
+            "history_change_reason": record.history_change_reason,
+        }
+
+    def to_dict(self):
+        return {
+            "changed_fields": list(self.changed_fields),
+            "changes": [change.to_dict() for change in self.changes],
+            "old_record": self._record_to_dict(self.old_record),
+            "new_record": self._record_to_dict(self.new_record),
+        }

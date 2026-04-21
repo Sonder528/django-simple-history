@@ -1107,6 +1107,135 @@ class GetPrevRecordAndNextRecordTestCase(TestCase):
             self.assertRecordsMatch(first_record.next_record, second_record)
 
 
+class HistoryChangeSummaryTestCase(TestCase):
+    def test_changes_from_previous_returns_none_for_first_record(self):
+        p = Poll.objects.create(question="what's up?", pub_date=today)
+        first_record = p.history.get()
+        with self.assertNumQueries(1):
+            self.assertIsNone(first_record.changes_from_previous())
+
+    def test_changes_from_previous_returns_delta_for_updated_record(self):
+        p = Poll.objects.create(question="what's up?", pub_date=today)
+        p.question = "what's up, man?"
+        p.save()
+        new_record, old_record = p.history.all()
+
+        with self.assertNumQueries(1):
+            delta = new_record.changes_from_previous()
+
+        expected_delta = ModelDelta(
+            [ModelChange("question", "what's up?", "what's up, man?")],
+            ["question"],
+            old_record,
+            new_record,
+        )
+        self.assertEqual(delta, expected_delta)
+
+    def test_changes_from_previous_with_excluded_fields(self):
+        p = Poll.objects.create(question="what's up?", pub_date=today)
+        p.question = "what's up, man?"
+        p.save()
+        new_record = p.history.first()
+
+        with self.assertNumQueries(1):
+            delta = new_record.changes_from_previous(excluded_fields=["question"])
+
+        expected_delta = ModelDelta([], [], new_record.prev_record, new_record)
+        self.assertEqual(delta, expected_delta)
+
+    def test_changes_from_previous_with_included_fields(self):
+        p = Poll.objects.create(question="what's up?", pub_date=today)
+        p.question = "what's up, man?"
+        p.save()
+        new_record = p.history.first()
+
+        with self.assertNumQueries(1):
+            delta = new_record.changes_from_previous(included_fields=[])
+
+        expected_delta = ModelDelta([], [], new_record.prev_record, new_record)
+        self.assertEqual(delta, expected_delta)
+
+    def test_model_change_to_dict_with_simple_values(self):
+        change = ModelChange("question", "old value", "new value")
+        expected = {"field": "question", "old": "old value", "new": "new value"}
+        self.assertEqual(change.to_dict(), expected)
+
+    def test_model_change_to_dict_with_deleted_object(self):
+        deleted_obj = DeletedObject(Poll, 123)
+        change = ModelChange("poll", deleted_obj, deleted_obj)
+        result = change.to_dict()
+
+        self.assertEqual(result["field"], "poll")
+        self.assertEqual(
+            result["old"],
+            {"deleted_object": True, "model": "tests.Poll", "pk": 123},
+        )
+        self.assertEqual(
+            result["new"],
+            {"deleted_object": True, "model": "tests.Poll", "pk": 123},
+        )
+
+    def test_model_change_to_dict_with_model_instance(self):
+        p = Poll.objects.create(question="what's up?", pub_date=today)
+        change = ModelChange("poll", None, p)
+        result = change.to_dict()
+
+        self.assertEqual(result["field"], "poll")
+        self.assertIsNone(result["old"])
+        self.assertEqual(
+            result["new"],
+            {"model": "tests.Poll", "pk": p.pk, "str": str(p)},
+        )
+
+    def test_model_change_to_dict_with_m2m_list(self):
+        m2m_value = [
+            {"pollwithmanytomany": 1, "place": 2},
+            {"pollwithmanytomany": 1, "place": 3},
+        ]
+        change = ModelChange("places", [], m2m_value)
+        result = change.to_dict()
+
+        self.assertEqual(result["field"], "places")
+        self.assertEqual(result["old"], [])
+        self.assertEqual(result["new"], m2m_value)
+
+    def test_model_delta_to_dict(self):
+        p = Poll.objects.create(question="what's up?", pub_date=today)
+        p.question = "what's up, man?"
+        p.save()
+        new_record, old_record = p.history.all()
+        delta = new_record.diff_against(old_record)
+
+        result = delta.to_dict()
+
+        self.assertEqual(result["changed_fields"], ["question"])
+        self.assertEqual(len(result["changes"]), 1)
+        self.assertEqual(result["changes"][0]["field"], "question")
+        self.assertEqual(result["changes"][0]["old"], "what's up?")
+        self.assertEqual(result["changes"][0]["new"], "what's up, man?")
+
+        self.assertIn("old_record", result)
+        self.assertIn("new_record", result)
+        self.assertIn("history_id", result["old_record"])
+        self.assertIn("history_date", result["old_record"])
+        self.assertIn("history_type", result["old_record"])
+        self.assertEqual(result["old_record"]["history_type"], "+")
+        self.assertEqual(result["new_record"]["history_type"], "~")
+
+    def test_model_delta_to_dict_with_multiple_changes(self):
+        p = Poll.objects.create(question="what's up?", pub_date=today)
+        p.question = "what's up, man?"
+        p.pub_date = tomorrow
+        p.save()
+        new_record, old_record = p.history.all()
+        delta = new_record.diff_against(old_record)
+
+        result = delta.to_dict()
+
+        self.assertEqual(result["changed_fields"], ["pub_date", "question"])
+        self.assertEqual(len(result["changes"]), 2)
+
+
 class CreateHistoryModelTests(unittest.TestCase):
     @staticmethod
     def create_history_model(model, inherited):
